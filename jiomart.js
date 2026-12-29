@@ -1,319 +1,171 @@
 (() => {
-  const STORE_KEY = 'jm_scraper_cache_v1';
-
-  // Edit your predefined categories and JioMart search/listing URLs here
-  const PRESET_SOURCES = [
-    { name: 'Dairy', url: 'https://www.jiomart.com/search/dairy' },
-    { name: 'Staples', url: 'https://www.jiomart.com/search/atta%20rice%20dal' },
-    { name: 'Snacks', url: 'https://www.jiomart.com/search/biscuits%20snacks' },
-    { name: 'Beverages', url: 'https://www.jiomart.com/search/tea%20coffee%20juice' },
-    { name: 'Personal Care', url: 'https://www.jiomart.com/search/soap%20shampoo' },
-    { name: 'Household', url: 'https://www.jiomart.com/search/detergent%20cleaner' },
-  ];
-
-  const RANGES = [
-    { key: 'all', label: 'All', min: 0, max: Infinity },
-    { key: '1-10', label: '₹1–10', min: 1, max: 10 },
-    { key: '11-25', label: '₹11–25', min: 11, max: 25 },
-    { key: '26-50', label: '₹26–50', min: 26, max: 50 },
-    { key: '50+', label: '₹50+', min: 50, max: Infinity },
-  ];
-
-  // Extract product cards from a Document (works for live DOM or DOMParser output)
-  const extractProducts = (doc, sourceName) => {
-    const out = [];
-    const seen = new Set();
-    const links = doc.querySelectorAll('a[href*="/p/"]');
-
-    for (const a of links) {
-      let href = a.getAttribute('href') || '';
-      if (href.startsWith('/')) href = 'https://www.jiomart.com' + href;
-      if (!href.startsWith('http') || /\/(page|c|collection|help|about|terms)\//i.test(href)) continue;
-      if (seen.has(href)) continue;
-      seen.add(href);
-
-      const card =
-        a.closest('li, article, [class*="plp-card"], [class*="product-card"], [class*="card"]') ||
-        a.parentElement;
-      if (!card || card.children.length > 18) continue;
-
-      const text = (card.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!text || /cashback|upi|credit card|debit card|wallet|min\.?\s*order|pay using/i.test(text)) {
-        continue;
-      }
-
-      const money = [...text.matchAll(/(?:₹|Rs\.?|INR)\s*([0-9,]+(?:\.[0-9]+)?)/gi)]
-        .map((m) => Number(m[1].replace(/,/g, '')))
-        .filter((n) => Number.isFinite(n) && n > 0);
-      if (!money.length) continue;
-
-      const price = Math.min(...money);
-      const mrp = money.length > 1 ? Math.max(...money) : null;
-      const offMatch = text.match(/(\d{1,2})\s*%\s*OFF/i);
-      const off = offMatch
-        ? Number(offMatch[1])
-        : mrp && mrp > price
-          ? Math.round(((mrp - price) / mrp) * 100)
-          : 0;
-
-      const title = (
-        card.querySelector('h2, h3, [class*="name"], [class*="title"]')?.textContent ||
-        a.getAttribute('title') ||
-        a.textContent ||
-        text
-      )
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 100);
-
-      out.push({ title, price, mrp, off, url: href, category: sourceName });
-    }
-    return out;
-  };
-
-  // Load/save cache
-  const loadCache = () => {
-    try {
-      const raw = localStorage.getItem(STORE_KEY);
-      return raw ? JSON.parse(raw) : [];
-    } catch {
-      return [];
-    }
-  };
-  const saveCache = (items) => {
-    try {
-      localStorage.setItem(STORE_KEY, JSON.stringify(items));
-    } catch {}
-  };
-
-  // Open separate tab immediately inside user gesture so Android Chrome doesn't block popup
-  const win = window.open('', '_blank');
-  if (!win) {
-    alert('Popup blocked! Allow popups for jiomart.com in Chrome settings and tap the bookmark again.');
+  const OVERLAY_ID = 'jr-jiomart-filter-overlay';
+  const existing = document.getElementById(OVERLAY_ID);
+  if (existing) {
+    existing.remove();
     return;
   }
 
-  // Also grab whatever is currently visible on the opener tab right away
-  const initialItems = extractProducts(document, 'Current Page');
-  const itemMap = new Map(loadCache().map((x) => [x.url, x]));
-  for (const it of initialItems) itemMap.set(it.url, it);
-  saveCache([...itemMap.values()]);
+  // Price buckets
+  const BUCKETS = [
+    { key: '1-10', label: '₹1–10', min: 1, max: 10 },
+    { key: '11-25', label: '₹11–25', min: 11, max: 25 },
+    { key: '26-50', label: '₹26–50', min: 26, max: 50 },
+    { key: '51+', label: '₹51+', min: 51, max: Infinity }
+  ];
 
-  // Build the dashboard HTML inside the new tab
-  win.document.open();
-  win.document.write(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>JioMart Deal Dashboard</title>
-<style>
-  *{box-sizing:border-box}
-  body{margin:0;padding:12px;background:#0f172a;color:#f8fafc;font:13px/1.4 system-ui,-apple-system,sans-serif}
-  h1{font-size:16px;margin:0 0 8px;display:flex;justify-content:space-between;align-items:center}
-  .row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;align-items:center}
-  input,select,button{font:inherit;border-radius:8px;border:1px solid #334155;padding:7px 10px}
-  input,select{background:#1e293b;color:#f8fafc}
-  input[type=text]{flex:1;min-width:160px}
-  button{background:#1e293b;color:#f8fafc;font-weight:600;cursor:pointer}
-  button.primary{background:#0284c7;border-color:#0284c7}
-  button.csv{background:#2563eb;border-color:#2563eb}
-  button.danger{background:#7f1d1d;border-color:#991b1b}
-  .chip{border-radius:999px;padding:5px 10px;font-size:12px}
-  .chip.active{background:#0284c7;border-color:#38bdf8}
-  #status{font-size:12px;color:#94a3b8;margin-bottom:8px;min-height:16px}
-  .card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:10px;margin-bottom:8px}
-  .title{font-weight:600;color:#e2e8f0;margin-bottom:4px}
-  .meta{color:#86efac;font-weight:600;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-  .mrp{color:#94a3b8;text-decoration:line-through;font-weight:400}
-  .tag{background:#334155;color:#cbd5e1;padding:2px 6px;border-radius:5px;font-size:11px;font-weight:500}
-  a{color:#60a5fa;text-decoration:none}
-</style>
-</head>
-<body>
-  <h1>
-    <span>JioMart Deals (<span id="cnt">0</span>)</span>
-    <span style="display:flex;gap:6px">
-      <button id="btn-csv" class="csv">CSV</button>
-      <button id="btn-clear" class="danger">Clear</button>
-    </span>
-  </h1>
+  // Parse currently loaded product cards from the DOM
+  function parseProducts() {
+    const seen = new Set();
+    const products = [];
 
-  <div class="row">
-    <input id="custom-kw" type="text" placeholder="Auto-fetch keywords (e.g. milk, oil, soap)">
-    <button id="btn-fetch-kw" class="primary">Fetch Keywords</button>
-    <button id="btn-fetch-all" class="primary">Fetch All Categories</button>
-  </div>
+    // JioMart renders product titles in <h5> inside cards
+    const titleEls = document.querySelectorAll('h5');
+    for (const h5 of titleEls) {
+      const name = h5.textContent.trim();
+      if (!name || name.length < 2) continue;
 
-  <div id="status">Loaded cached items. Tap a Fetch button to pull live pages.</div>
-
-  <div class="row">
-    <input id="filter-kw" type="text" placeholder="Filter loaded items...">
-    <select id="sort">
-      <option value="off_desc">Discount: High → Low</option>
-      <option value="price_asc">Price: Low → High</option>
-      <option value="price_desc">Price: High → Low</option>
-    </select>
-  </div>
-
-  <div id="ranges" class="row"></div>
-  <div id="cats" class="row"></div>
-  <div id="list"></div>
-</body>
-</html>`);
-  win.document.close();
-
-  // State inside dashboard
-  let activeRange = 'all';
-  let activeCat = 'All';
-  let activeSort = 'off_desc';
-  const d = win.document;
-  const $ = (s) => d.querySelector(s);
-
-  const setStatus = (msg) => { $('#status').textContent = msg; };
-
-  const getFiltered = () => {
-    const r = RANGES.find((x) => x.key === activeRange) || RANGES[0];
-    const kw = ($('#filter-kw').value || '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-
-    return [...itemMap.values()]
-      .filter((it) => {
-        if (it.price < r.min || it.price > r.max) return false;
-        if (activeCat !== 'All' && it.category !== activeCat) return false;
-        if (kw.length) {
-          const hay = (it.title + ' ' + it.category + ' ' + it.url).toLowerCase();
-          if (!kw.some((k) => hay.includes(k))) return false;
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        if (activeSort === 'price_asc') return a.price - b.price || b.off - a.off;
-        if (activeSort === 'price_desc') return b.price - a.price || b.off - a.off;
-        return b.off - a.off || a.price - b.price;
-      });
-  };
-
-  const render = () => {
-    const rangesEl = $('#ranges');
-    rangesEl.innerHTML = '';
-    for (const r of RANGES) {
-      const b = d.createElement('button');
-      b.className = 'chip' + (activeRange === r.key ? ' active' : '');
-      b.textContent = r.label;
-      b.onclick = () => { activeRange = r.key; render(); };
-      rangesEl.append(b);
-    }
-
-    const cats = ['All', ...new Set([...itemMap.values()].map((x) => x.category))];
-    const catsEl = $('#cats');
-    catsEl.innerHTML = '';
-    for (const c of cats) {
-      const b = d.createElement('button');
-      b.className = 'chip' + (activeCat === c ? ' active' : '');
-      b.textContent = c;
-      b.onclick = () => { activeCat = c; render(); };
-      catsEl.append(b);
-    }
-
-    const filtered = getFiltered();
-    $('#cnt').textContent = `${filtered.length}/${itemMap.size}`;
-
-    const listEl = $('#list');
-    listEl.innerHTML = '';
-    if (!filtered.length) {
-      listEl.innerHTML = '<div style="color:#94a3b8;padding:12px 0">No items match the current filters.</div>';
-      return;
-    }
-
-    for (const it of filtered) {
-      const card = d.createElement('div');
-      card.className = 'card';
-      const mrp = it.mrp && it.mrp > it.price ? `<span class="mrp">₹${it.mrp}</span>` : '';
-      card.innerHTML =
-        `<div class="title">${it.title}</div>` +
-        `<div class="meta"><span>₹${it.price}</span>${mrp}<span>${it.off}% OFF</span>` +
-        `<span class="tag">${it.category}</span>` +
-        `<a href="${it.url}" target="_blank">Open ↗</a></div>`;
-      listEl.append(card);
-    }
-  };
-
-  // Background page fetcher (runs from the opener origin context via fetch)
-  const fetchAndMerge = async (targets) => {
-    const parser = new DOMParser();
-    let added = 0;
-
-    for (let i = 0; i < targets.length; i++) {
-      const t = targets[i];
-      setStatus(`Fetching (${i + 1}/${targets.length}): ${t.name}...`);
-      try {
-        const res = await fetch(t.url, { credentials: 'include' });
-        if (!res.ok) {
-          setStatus(`Skipped ${t.name} (HTTP ${res.status})`);
-          continue;
-        }
-        const html = await res.text();
-        const doc = parser.parseFromString(html, 'text/html');
-        const items = extractProducts(doc, t.name);
-        for (const it of items) {
-          if (!itemMap.has(it.url)) added++;
-          itemMap.set(it.url, it);
-        }
-        saveCache([...itemMap.values()]);
-        render();
-      } catch (err) {
-        setStatus(`Error on ${t.name}: ${err.message}`);
+      // Walk up to find the card container containing a ₹ price
+      let card = h5.parentElement;
+      let depth = 0;
+      while (card && depth < 5) {
+        if (card.textContent.includes('₹') && card.querySelector('img')) break;
+        card = card.parentElement;
+        depth++;
       }
-      // Small delay to avoid hammering JioMart
-      await new Promise((r) => setTimeout(r, 600));
-    }
-    setStatus(`Done! Total saved: ${itemMap.size} (+${added} new).`);
-  };
+      if (!card) continue;
 
-  $('#btn-fetch-all').onclick = () => fetchAndMerge(PRESET_SOURCES);
-  $('#btn-fetch-kw').onclick = () => {
-    const kws = ($('#custom-kw').value || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (!kws.length) {
-      setStatus('Enter at least one keyword first (e.g. milk, oil).');
+      // Extract the selling price (first ₹ amount found in the card)
+      const priceMatches = [...card.textContent.matchAll(/₹\s*([\d,]+(?:\.\d{1,2})?)/g)];
+      if (!priceMatches.length) continue;
+
+      const price = parseFloat(priceMatches[0][1].replace(/,/g, ''));
+      if (isNaN(price) || price <= 0) continue;
+
+      const mrp = priceMatches.length > 1 ? parseFloat(priceMatches[1][1].replace(/,/g, '')) : null;
+      const dedupeKey = `${name.toLowerCase()}|${price}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      const linkEl = card.closest('a') || card.querySelector('a');
+      const url = linkEl ? linkEl.href : null;
+
+      products.push({ name, price, mrp, url });
+    }
+
+    return products.sort((a, b) => a.price - b.price);
+  }
+
+  // Group products by bucket
+  function groupByBucket(products) {
+    const grouped = { '1-10': [], '11-25': [], '26-50': [], '51+': [] };
+    for (const p of products) {
+      const bucket = BUCKETS.find(b => p.price >= b.min && p.price <= b.max);
+      if (bucket) grouped[bucket.key].push(p);
+    }
+    return grouped;
+  }
+
+  // Create overlay UI
+  const overlay = document.createElement('div');
+  overlay.id = OVERLAY_ID;
+  overlay.style.cssText = `
+    position: fixed; inset: 0; z-index: 999999;
+    background: #fff; display: flex; flex-direction: column;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: #111;
+  `;
+
+  overlay.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;background:#0c5273;color:#fff;">
+      <strong style="font-size:15px;">JioMart Price Filter</strong>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button id="jr-load-more" style="background:#fff;color:#0c5273;border:none;border-radius:6px;padding:6px 10px;font-size:12px;font-weight:600;">Load More</button>
+        <button id="jr-close" style="background:transparent;color:#fff;border:1px solid rgba(255,255,255,0.5);border-radius:6px;padding:5px 10px;font-size:13px;">✕</button>
+      </div>
+    </div>
+    <div id="jr-tabs" style="display:flex;gap:6px;padding:10px 12px;border-bottom:1px solid #e5e7eb;overflow-x:auto;background:#f8fafc;"></div>
+    <div style="padding:8px 12px;border-bottom:1px solid #f1f5f9;">
+      <input id="jr-search" type="search" placeholder="Filter by product name..." style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;" />
+    </div>
+    <div id="jr-list" style="flex:1;overflow-y:auto;padding:8px 12px;"></div>
+  `;
+
+  document.body.appendChild(overlay);
+
+  let activeBucket = '1-10';
+  let searchTerm = '';
+
+  function render() {
+    const products = parseProducts();
+    const grouped = groupByBucket(products);
+
+    // Render tabs with counts
+    const tabsEl = overlay.querySelector('#jr-tabs');
+    tabsEl.innerHTML = '';
+    for (const b of BUCKETS) {
+      const count = grouped[b.key].length;
+      const btn = document.createElement('button');
+      const isActive = activeBucket === b.key;
+      btn.textContent = `${b.label} (${count})`;
+      btn.style.cssText = `
+        flex: 1; white-space: nowrap; padding: 7px 10px; border-radius: 999px;
+        border: 1px solid ${isActive ? '#0c5273' : '#cbd5e1'};
+        background: ${isActive ? '#0c5273' : '#fff'};
+        color: ${isActive ? '#fff' : '#334155'};
+        font-size: 12px; font-weight: 600;
+      `;
+      btn.onclick = () => {
+        activeBucket = b.key;
+        render();
+      };
+      tabsEl.appendChild(btn);
+    }
+
+    // Filter active bucket by search term
+    const items = grouped[activeBucket].filter(p =>
+      !searchTerm || p.name.toLowerCase().includes(searchTerm)
+    );
+
+    const listEl = overlay.querySelector('#jr-list');
+    if (!items.length) {
+      listEl.innerHTML = `<div style="padding:24px 12px;text-align:center;color:#64748b;font-size:14px;">No products in this range yet. Tap <strong>Load More</strong> to scroll the page and fetch more.</div>`;
       return;
     }
-    const targets = kws.map((k) => ({
-      name: k,
-      url: 'https://www.jiomart.com/search/' + encodeURIComponent(k),
-    }));
-    fetchAndMerge(targets);
-  };
 
-  $('#filter-kw').oninput = render;
-  $('#sort').onchange = (e) => { activeSort = e.target.value; render(); };
-  $('#btn-clear').onclick = () => {
-    itemMap.clear();
-    saveCache([]);
-    activeCat = 'All';
+    listEl.innerHTML = items.map(p => {
+      const mrpHtml = p.mrp && p.mrp > p.price
+        ? `<span style="text-decoration:line-through;color:#94a3b8;font-size:12px;margin-left:6px;">₹${p.mrp}</span>`
+        : '';
+      const titleHtml = p.url
+        ? `<a href="${p.url}" target="_blank" style="color:#0f172a;text-decoration:none;font-weight:500;">${p.name}</a>`
+        : `<span style="font-weight:500;">${p.name}</span>`;
+      return `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 4px;border-bottom:1px solid #f1f5f9;">
+          <div style="font-size:13px;line-height:1.35;">${titleHtml}</div>
+          <div style="white-space:nowrap;font-size:14px;font-weight:700;color:#0c5273;">₹${p.price}${mrpHtml}</div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  overlay.querySelector('#jr-close').onclick = () => overlay.remove();
+  overlay.querySelector('#jr-search').oninput = (e) => {
+    searchTerm = e.target.value.trim().toLowerCase();
     render();
-    setStatus('Cache cleared.');
   };
-  $('#btn-csv').onclick = async () => {
-    const filtered = getFiltered();
-    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const csv = [
-      ['title', 'price', 'mrp', 'off_pct', 'category', 'url'],
-      ...filtered.map((d) => [d.title, d.price, d.mrp ?? '', d.off, d.category, d.url]),
-    ]
-      .map((r) => r.map(esc).join(','))
-      .join('\n');
-    try {
-      await win.navigator.clipboard.writeText(csv);
-      setStatus(`Copied ${filtered.length} rows to clipboard.`);
-    } catch {
-      win.prompt('Copy CSV:', csv);
+  overlay.querySelector('#jr-load-more').onclick = async (e) => {
+    const btn = e.target;
+    btn.textContent = 'Loading...';
+    btn.disabled = true;
+    // Scroll down in steps to trigger JioMart's infinite scroll
+    for (let i = 0; i < 4; i++) {
+      window.scrollTo(0, document.body.scrollHeight);
+      await new Promise(r => setTimeout(r, 900));
     }
+    btn.textContent = 'Load More';
+    btn.disabled = false;
+    render();
   };
 
   render();
